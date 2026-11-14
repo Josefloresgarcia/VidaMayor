@@ -5,7 +5,7 @@
 --  Es seguro ejecutarlo más de una vez.
 --
 --  Idea de seguridad (explicable en la escuela):
---   · Las 4 tablas están BLOQUEADAS: la app no puede leerlas ni escribirlas directamente.
+--   · Las tablas están BLOQUEADAS: la app no puede leerlas ni escribirlas directamente.
 --   · La app solo puede llamar a unas funciones (adulto_* y familiar_*), y cada función
 --     pide un secreto:
 --        - el ADULTO usa su "llave" (un UUID que solo vive en su teléfono),
@@ -73,16 +73,37 @@ create table if not exists public.mensajes (
 create unique index if not exists mensajes_seq_idx on public.mensajes (seq);
 create index if not exists mensajes_familia_idx on public.mensajes (familia_id, seq desc);
 
+-- Teléfonos que reciben avisos push (el "token" lo da Firebase y es único por instalación de la app)
+create table if not exists public.dispositivos (
+  token       text primary key check (char_length(token) between 20 and 4096),
+  familia_id  uuid not null references public.familias(id) on delete cascade,
+  miembro_id  uuid references public.miembros(id) on delete cascade,   -- null = es el teléfono del adulto
+  actualizado timestamptz not null default now()
+);
+create index if not exists dispositivos_familia_idx on public.dispositivos (familia_id);
+
+-- Dónde está la función que manda los push y su contraseña (una sola fila; se llena con GUIA-PUSH.md).
+-- Si está vacía, todo funciona igual, solo que no se mandan push.
+create table if not exists public.push_config (
+  id      int primary key default 1 check (id = 1),
+  url     text not null,
+  secreto text not null check (char_length(secreto) >= 16)
+);
+
 -- ─── 2. Candado: nadie toca las tablas directamente ────────────────
 alter table public.familias enable row level security;
 alter table public.miembros enable row level security;
 alter table public.alertas  enable row level security;
 alter table public.mensajes enable row level security;
+alter table public.dispositivos enable row level security;
+alter table public.push_config  enable row level security;
 -- (sin políticas = nadie con la clave pública puede leer ni escribir)
 revoke all on public.familias from anon, authenticated;
 revoke all on public.miembros from anon, authenticated;
 revoke all on public.alertas  from anon, authenticated;
 revoke all on public.mensajes from anon, authenticated;
+revoke all on public.dispositivos from anon, authenticated;
+revoke all on public.push_config  from anon, authenticated;
 
 -- ─── 3. Funciones auxiliares (internas, la app no puede llamarlas) ──
 
@@ -492,6 +513,149 @@ begin
 end;
 $$;
 
+-- ─── 5b. Avisos push (emergencias y mensajes) ──────────────────────
+-- Las alertas y los mensajes nuevos disparan, desde la propia base de datos, una llamada a la
+-- función "enviar-push" (supabase/functions/enviar-push), que se los pasa a Firebase.
+-- Si algo falla aquí (sin configurar, sin internet, etc.) NUNCA se estorba a la alerta ni al chat.
+
+do $$
+begin
+  create extension if not exists pg_net;
+exception when others then
+  raise notice 'No se pudo activar pg_net (%). Actívala en Database → Extensions para tener push.', sqlerrm;
+end $$;
+
+-- Manda un JSON a la función de push (interna)
+create or replace function public._push_enviar(p_payload jsonb)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_cfg public.push_config;
+begin
+  select * into v_cfg from public.push_config where id = 1;
+  if not found then return; end if;
+  perform net.http_post(
+    url := v_cfg.url,
+    body := p_payload,
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-push-secreto', v_cfg.secreto),
+    timeout_milliseconds := 5000);
+exception when others then
+  raise warning 'push no enviado: %', sqlerrm;
+end;
+$$;
+
+-- Alerta nueva → push a los teléfonos de los familiares autorizados
+create or replace function public._push_alerta()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare v_tokens jsonb; v_nombre text;
+begin
+  select coalesce(jsonb_agg(d.token), '[]') into v_tokens
+    from public.dispositivos d join public.miembros m on m.id = d.miembro_id
+   where d.familia_id = new.familia_id and m.autorizado;
+  if jsonb_array_length(v_tokens) > 0 then
+    select nullif(trim(adulto_nombre), '') into v_nombre from public.familias where id = new.familia_id;
+    perform public._push_enviar(jsonb_build_object(
+      'tipo', 'emergencia',
+      'tokens', v_tokens,
+      'titulo', '¡Emergencia!',
+      'texto', coalesce(v_nombre, 'Tu familiar') || ' pidió ayuda. Abre VidaMayor para llamarle.',
+      'tag', 'sos-' || new.id::text));
+  end if;
+  return null;
+exception when others then
+  raise warning 'push de alerta: %', sqlerrm;
+  return null;
+end;
+$$;
+
+-- Mensaje nuevo → push a los demás (el texto del mensaje NO se manda: se vería en la pantalla de bloqueo)
+create or replace function public._push_mensaje()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare v_tokens jsonb;
+begin
+  select coalesce(jsonb_agg(d.token), '[]') into v_tokens
+    from public.dispositivos d left join public.miembros m on m.id = d.miembro_id
+   where d.familia_id = new.familia_id
+     and (d.miembro_id is null or m.autorizado)
+     and case when new.autor = 'adulto' then d.miembro_id is not null
+              else d.miembro_id is null or d.miembro_id::text <> new.autor end;
+  if jsonb_array_length(v_tokens) > 0 then
+    perform public._push_enviar(jsonb_build_object(
+      'tipo', 'mensaje',
+      'tokens', v_tokens,
+      'titulo', new.nombre,
+      'texto', case when new.tipo = 'voz' then 'Te envió una nota de voz' else 'Te envió un mensaje' end,
+      'tag', 'chat-' || new.familia_id::text));
+  end if;
+  return null;
+exception when others then
+  raise warning 'push de mensaje: %', sqlerrm;
+  return null;
+end;
+$$;
+
+drop trigger if exists push_alerta on public.alertas;
+create trigger push_alerta after insert on public.alertas
+  for each row execute function public._push_alerta();
+drop trigger if exists push_mensaje on public.mensajes;
+create trigger push_mensaje after insert on public.mensajes
+  for each row execute function public._push_mensaje();
+
+-- Registro del teléfono (adulto: con su llave · familiar: con su token)
+create or replace function public._push_guardar(p_fam uuid, p_miembro uuid, p_push text)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  p_push := trim(coalesce(p_push, ''));
+  if char_length(p_push) not between 20 and 4096 then raise exception 'token_push_invalido'; end if;
+  if not exists (select 1 from public.dispositivos where token = p_push)
+     and (select count(*) from public.dispositivos where familia_id = p_fam) >= 20 then
+    raise exception 'demasiados_dispositivos';
+  end if;
+  insert into public.dispositivos (token, familia_id, miembro_id)
+  values (p_push, p_fam, p_miembro)
+  on conflict (token) do update
+    set familia_id = excluded.familia_id, miembro_id = excluded.miembro_id, actualizado = now();
+end;
+$$;
+
+create or replace function public.adulto_push_registrar(p_llave uuid, p_push text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+begin
+  perform public._push_guardar(public._familia_de_llave(p_llave), null, p_push);
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
+create or replace function public.adulto_push_borrar(p_llave uuid, p_push text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare v_id uuid;
+begin
+  v_id := public._familia_de_llave(p_llave);
+  delete from public.dispositivos where token = p_push and familia_id = v_id;
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
+create or replace function public.familiar_push_registrar(p_token uuid, p_push text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare v_m public.miembros;
+begin
+  select * into v_m from public.miembros where token = p_token;
+  if not found then raise exception 'token_invalido'; end if;
+  perform public._push_guardar(v_m.familia_id, v_m.id, p_push);
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
+create or replace function public.familiar_push_borrar(p_token uuid, p_push text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare v_m public.miembros;
+begin
+  select * into v_m from public.miembros where token = p_token;
+  if not found then raise exception 'token_invalido'; end if;
+  delete from public.dispositivos where token = p_push and miembro_id = v_m.id;
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
 -- ─── 6. Permisos: la app solo puede llamar a las funciones públicas ─
 revoke all on function public._norm_codigo(text)                  from public, anon, authenticated;
 revoke all on function public._codigo_nuevo()                     from public, anon, authenticated;
@@ -501,6 +665,10 @@ revoke all on function public._miembro_autorizado(uuid)           from public, a
 revoke all on function public._chat_leer(uuid, bigint)            from public, anon, authenticated;
 revoke all on function public._chat_enviar(uuid, text, text, text, text, text, text, int) from public, anon, authenticated;
 revoke all on function public._chat_audio(uuid, uuid)             from public, anon, authenticated;
+revoke all on function public._push_enviar(jsonb)                 from public, anon, authenticated;
+revoke all on function public._push_alerta()                      from public, anon, authenticated;
+revoke all on function public._push_mensaje()                     from public, anon, authenticated;
+revoke all on function public._push_guardar(uuid, uuid, text)     from public, anon, authenticated;
 
 do $$
 declare f text;
@@ -524,7 +692,11 @@ begin
     'familiar_salir(uuid)',
     'familiar_chat_leer(uuid,bigint)',
     'familiar_chat_enviar(uuid,text,text,text,text,int)',
-    'familiar_chat_audio(uuid,uuid)']
+    'familiar_chat_audio(uuid,uuid)',
+    'adulto_push_registrar(uuid,text)',
+    'adulto_push_borrar(uuid,text)',
+    'familiar_push_registrar(uuid,text)',
+    'familiar_push_borrar(uuid,text)']
   loop
     execute format('revoke all on function public.%s from public', f);
     execute format('grant execute on function public.%s to anon, authenticated', f);

@@ -329,3 +329,28 @@ input[name="codigo"] { text-transform: uppercase; letter-spacing: .12em; }
 .chat-entry .badge { position: static; }
 .tab .pill { position: relative; }
 .tab .pill .badge { top: -.35rem; right: -.1rem; }
+
+/* ── Alarma de medicina y sirena ── */
+.alarma { position: fixed; inset: 0; z-index: 300; display: grid; grid-template-columns: minmax(0, 1fr); padding: 1rem calc(1rem + env(safe-area-inset-right, 0px)) calc(1rem + var(--sab)) calc(1rem + env(safe-area-inset-left, 0px)); background: rgba(35, 49, 58, .78); overflow: auto; }
+.alarma-card { width: 100%; max-width: 26rem; margin: auto; background: var(--bg); border-radius: 28px; padding: 1.5rem 1.2rem 1.3rem; text-align: center; box-shadow: 0 20px 50px rgba(0, 0, 0, .35); }
+.alarma-card h2 { font-size: 1.6rem; line-height: 1.2; margin-top: .6rem; }
+.alarma-card p { margin: .6rem 0 1.1rem; font-size: 1.15rem; color: var(--ink2); white-space: pre-line; }
+.alarma-card .btn + .btn { margin-top: .7rem; }
+.alarma-icono { width: 5rem; height: 5rem; margin: 0 auto; border-radius: 50%; display: grid; place-items: center; background: var(--primary-l); color: var(--primary-d); }
+.alarma-icono .ico { width: 2.6rem; height: 2.6rem; }
+body.con-alarma { overflow: hidden; }
+.test-row { display: flex; gap: .6rem; padding-top: .85rem; border-top: 1px solid var(--line); }
+.test-row .btn { flex: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .alarma-icono { animation: latido 1.2s ease-in-out infinite; }
+  .sirena-on { animation: latido 1s ease-in-out infinite; }
+}
+@media (max-height: 720px) {
+  .alarma { padding-top: .6rem; padding-bottom: calc(.6rem + var(--sab)); }
+  .alarma-card { padding: 1rem .9rem .9rem; border-radius: 22px; }
+  .alarma-icono { width: 3.2rem; height: 3.2rem; }
+  .alarma-icono .ico { width: 1.7rem; height: 1.7rem; }
+  .alarma-card h2 { font-size: 1.3rem; margin-top: .4rem; }
+  .alarma-card p { font-size: 1rem; margin: .4rem 0 .8rem; }
+  .alarma-card .btn + .btn { margin-top: .5rem; }
+}

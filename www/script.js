@@ -102,7 +102,7 @@ function defaults() {
     profile: { name: '', age: '', phone: '', photo: '', doctorName: '', doctorPhone: '', medicalInfo: '' },
     settings: {
       size: 'normal',
-      notif: { enabled: false, followUp: true },
+      notif: { enabled: false, followUp: true, alarm: true, sirena: true, push: true },
       privacy: { meds: true, appts: true, location: false },
     },
     meds: [],       // { id, name, dose, time:'08:00', notes }
@@ -111,7 +111,7 @@ function defaults() {
     family: [],     // contactos de emergencia: { id, name, relation, phone, photo }
     location: null, // { lat, lng, acc, at }
     alerts: [],     // { id, at, loc, resolvedAt, cloud, locSent, closedSent }
-    nube: { rol: '', codigo: '', llave: '', token: '', miembro: '', adulto: '', nombre: '', ultimaAlerta: '', chatVisto: 0 }, // rol: 'adulto' | 'familiar'
+    nube: { rol: '', codigo: '', llave: '', token: '', miembro: '', adulto: '', nombre: '', ultimaAlerta: '', chatVisto: 0, pushTok: '' }, // rol: 'adulto' | 'familiar'
   };
 }
 function merge(base, saved) {
@@ -240,23 +240,175 @@ function webNotify(title, body) {
   try { new Notification(title, { body }); } catch (e) { /* ignorar */ }
 }
 
-/** Arma los avisos de los próximos 7 días (medicinas) y 30 días (citas) */
-function buildSchedule(now = new Date()) {
+/* ── Avisos push (Firebase): emergencias y mensajes de la familia aunque la app esté cerrada ──
+   El servidor (supabase/esquema.sql + función enviar-push) los manda a los teléfonos registrados.
+   Solo funcionan en el APK y si se compiló con el google-services.json de Firebase (ver GUIA-PUSH.md). */
+const PUSH_CANALES = [
+  { id: 'vm-emergencia', name: 'Emergencias de la familia', description: 'Cuando alguien de tu familia pide ayuda', importance: 5, visibility: 1, vibration: true, lights: true, sound: 'vm_sirena.wav' },
+  { id: 'vm-mensajes', name: 'Mensajes de la familia', description: 'Mensajes y notas de voz', importance: 4, visibility: 1, vibration: true },
+];
+const pushQuiere = () => isNative && nubeOn() && (esAdulto() || esFamiliar()) && state.settings.notif.push !== false;
+/** Pide permiso, crea los canales y registra este teléfono en Firebase (el token llega por el evento 'registration') */
+async function pushActivar({ pedir = true } = {}) {
+  const PN = plug('PushNotifications'), V = va();
+  if (!PN || !V || !pushQuiere()) return false;
+  try {
+    const disp = await V.pushDisponible();
+    if (!disp || !disp.ok) return false;   // la app se compiló sin Firebase: no se intenta (así no falla)
+    let p = await PN.checkPermissions();
+    if (p.receive !== 'granted' && pedir && p.receive !== 'denied') p = await PN.requestPermissions();
+    if (p.receive !== 'granted') return false;
+    for (const c of PUSH_CANALES) { try { await PN.createChannel(c); } catch (e) { /* ya existe */ } }
+    await PN.register();
+    return true;
+  } catch (e) { console.warn('Push:', e); return false; }
+}
+/** Llegó el token de Firebase: se guarda en la nube, ligado a esta familia (o a este familiar) */
+async function pushGuardar(token) {
+  if (!token || !pushQuiere() || state.nube.pushTok === token) return;
+  try {
+    if (esAdulto()) await NUBE.rpc('adulto_push_registrar', { p_llave: state.nube.llave, p_push: token });
+    else await NUBE.rpc('familiar_push_registrar', { p_token: state.nube.token, p_push: token });
+    state.nube.pushTok = token; persist();
+  } catch (e) { console.warn('Push no registrado:', e); }   // se reintenta la próxima vez que se abra la app
+}
+/** Apagar los avisos: se borra este teléfono de la nube y se suelta el token */
+async function pushQuitar() {
+  const tok = state.nube.pushTok;
+  state.nube.pushTok = ''; persist();
+  try {
+    if (tok && esAdulto()) await NUBE.rpc('adulto_push_borrar', { p_llave: state.nube.llave, p_push: tok });
+    else if (tok && esFamiliar()) await NUBE.rpc('familiar_push_borrar', { p_token: state.nube.token, p_push: tok });
+  } catch (e) { /* sin internet: el servidor limpia solo los teléfonos que ya no existen */ }
+  const PN = plug('PushNotifications');
+  if (PN) { try { await PN.unregister(); } catch (e) { /* nada */ } }
+}
+/** Llegó un aviso con la app abierta: no hace falta mostrarlo, solo adelantar la revisión */
+function pushRecibido(n) {
+  const tipo = n && n.data && n.data.tipo;
+  if (tipo === 'emergencia') nubeKick();
+  else if (tipo === 'mensaje' && chatDisponible()) chatPoll({ force: true });
+}
+/** La persona tocó el aviso */
+function pushAbierto(n) {
+  const tipo = n && n.data && n.data.tipo;
+  if (!tipo) return;
+  if ($('#app').hidden) { ui.pushPendiente = tipo; return; }   // aún en la bienvenida: se atiende al entrar
+  nubeKick();
+  if (tipo === 'mensaje' && chatDisponible()) abrirChat();
+  else if (tipo === 'emergencia' && ui.view === 'chat') go('inicio');   // el familiar ve la alerta arriba, en su panel
+}
+
+/* ── Sonidos (en el navegador). En el APK la alarma y la sirena suenan desde el código nativo
+      (VidaAudio): con la app cerrada, por el canal de alarma y con el volumen alto. ── */
+const Snd = (() => {
+  let ctx = null, nodos = [], timers = [], modo = '';
+  const audio = () => {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      ctx = ctx || new AC();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      return ctx;
+    } catch (e) { return null; }
+  };
+  function parar() {
+    timers.forEach((t) => clearInterval(t)); timers = [];
+    nodos.forEach((n) => { try { if (n.stop) n.stop(); else n.disconnect(); } catch (e) { /* ya estaba parado */ } });
+    nodos = []; modo = '';
+    delete document.documentElement.dataset.sonando;
+    try { if (navigator.vibrate) navigator.vibrate(0); } catch (e) { /* sin vibración */ }
+  }
+  function sirena() {
+    const a = audio(); if (!a) return false;
+    const osc = a.createOscillator(), lfo = a.createOscillator(), prof = a.createGain(), vol = a.createGain();
+    osc.type = 'square'; osc.frequency.value = 1150;       // centro del lamento
+    lfo.type = 'triangle'; lfo.frequency.value = 0.65;      // sube y baja cada ~1.5 s
+    prof.gain.value = 450;                                  // entre ~700 y ~1600 Hz
+    vol.gain.value = 0.35;
+    lfo.connect(prof); prof.connect(osc.frequency); osc.connect(vol); vol.connect(a.destination);
+    osc.start(); lfo.start();
+    nodos.push(osc, lfo, vol);
+    return true;
+  }
+  function alarma() {
+    const a = audio(); if (!a) return false;
+    const osc = a.createOscillator(), vol = a.createGain();
+    osc.type = 'square'; vol.gain.value = 0.0001;
+    osc.connect(vol); vol.connect(a.destination); osc.start();
+    const tanda = () => {
+      const t0 = a.currentTime + 0.05;
+      [1760, 2093, 1760, 2093].forEach((f, i) => {
+        const t = t0 + i * 0.23;
+        osc.frequency.setValueAtTime(f, t);
+        vol.gain.setValueAtTime(0.0001, t);
+        vol.gain.linearRampToValueAtTime(0.25, t + 0.01);
+        vol.gain.setValueAtTime(0.25, t + 0.12);
+        vol.gain.linearRampToValueAtTime(0.0001, t + 0.14);
+      });
+    };
+    tanda(); timers.push(setInterval(tanda, 2400));
+    nodos.push(osc, vol);
+    return true;
+  }
+  return {
+    start(m) {
+      parar();
+      const ok = m === 'sirena' ? sirena() : alarma();
+      modo = ok ? m : '';
+      if (ok) document.documentElement.dataset.sonando = m;
+      const patron = m === 'sirena' ? [600, 250, 600, 250, 600] : [400, 250, 400, 250, 800];
+      const vib = () => { try { if (navigator.vibrate) navigator.vibrate(patron); } catch (e) { /* sin vibración */ } };
+      vib(); timers.push(setInterval(vib, 3500));
+      timers.push(setTimeout(() => { if (modo === m) parar(); }, m === 'sirena' ? 300000 : 90000));
+      return ok;
+    },
+    stop: parar,
+    get modo() { return modo; },
+  };
+})();
+
+/** Plugin nativo de alarma y sirena (solo existe en el APK) */
+const va = () => plug('VidaAudio');
+const alarmaOn = () => !!(state.settings.notif.enabled && state.settings.notif.alarm);
+
+/** Medicinas pendientes agrupadas por día y hora (varias medicinas a la misma hora = un solo aviso) */
+function medSlots(now, dias) {
+  const out = [];
+  for (let n = 0; n < dias; n++) {
+    const date = dstr(addDays(now, n));
+    const slots = {};
+    for (const m of state.meds) { if (isTaken(m.id, date)) continue; (slots[m.time] ||= []).push(m); }
+    for (const [time, meds] of Object.entries(slots)) out.push({ date, time, when: at(date, time), meds });
+  }
+  return out;
+}
+const medsTexto = (meds) => meds.map((m) => m.name + (m.dose ? ` · ${m.dose}` : '')).join('\n');
+
+/** Alarmas de medicina para la parte nativa: próximos 14 días */
+function buildAlarmas(now = new Date()) {
+  return medSlots(now, 14).filter((x) => x.when > now).map((x) => ({
+    id: hash(`alm|${x.date}|${x.time}`) & 0x7fffffff,
+    at: x.when.getTime(),
+    titulo: 'Hora de tomar tu medicina',
+    texto: medsTexto(x.meds),
+    meds: x.meds.map((m) => m.id),
+    fecha: x.date,
+  })).slice(0, 120);
+}
+
+/** Arma los avisos de los próximos 7 días (medicinas) y 30 días (citas).
+    `conAlarma`: la alarma nativa ya se encarga de la hora exacta de las medicinas. */
+function buildSchedule(now = new Date(), conAlarma = false) {
   const out = [];
   const push = (key, when, title, body, type) => {
     if (when <= now) return;
     out.push({ id: hash(key) & 0x7fffffff, title, body, schedule: { at: when, allowWhileIdle: true }, channelId: CHANNEL, smallIcon: 'ic_stat_vidamayor', iconColor: '#2E7D74', extra: { type } });
   };
-  for (let n = 0; n < 7; n++) {
-    const date = dstr(addDays(now, n));
-    const slots = {};
-    for (const m of state.meds) { if (isTaken(m.id, date)) continue; (slots[m.time] ||= []).push(m); }
-    for (const [time, meds] of Object.entries(slots)) {
-      const when = at(date, time);
-      push(`med|${date}|${time}`, when, 'Hora de tomar tu medicina', meds.map((m) => m.name + (m.dose ? ` · ${m.dose}` : '')).join('\n'), 'med');
-      if (state.settings.notif.followUp) {
-        push(`medf|${date}|${time}`, new Date(when.getTime() + 30 * 60000), '¿Ya tomaste tu medicina?', `Aún no la confirmas: ${meds.map((m) => m.name).join(', ')}. Ábrela y presiona "Ya lo tomé".`, 'medf');
-      }
+  for (const x of medSlots(now, 7)) {
+    if (!conAlarma) push(`med|${x.date}|${x.time}`, x.when, 'Hora de tomar tu medicina', medsTexto(x.meds), 'med');
+    if (state.settings.notif.followUp) {
+      push(`medf|${x.date}|${x.time}`, new Date(x.when.getTime() + 30 * 60000), '¿Ya tomaste tu medicina?', `Aún no la confirmas: ${x.meds.map((m) => m.name).join(', ')}. Ábrela y presiona "Ya lo tomé".`, 'medf');
     }
   }
   for (const a of state.appts) {
@@ -272,13 +424,22 @@ function buildSchedule(now = new Date()) {
 let schedTimer = null;
 function scheduleReminders() { clearTimeout(schedTimer); schedTimer = setTimeout(syncNative, 400); }
 async function syncNative() {
-  const LN = plug('LocalNotifications');
-  if (!isNative || !LN) return;
+  if (!isNative) return;
+  const LN = plug('LocalNotifications'), V = va();
+  let conAlarma = false;
+  if (V) {
+    try {
+      const quiere = alarmaOn();
+      await V.programarAlarmas({ alarmas: quiere ? buildAlarmas() : [] });
+      conAlarma = quiere;
+    } catch (e) { console.warn('Alarma nativa:', e); conAlarma = false; }   // APK sin el módulo: los avisos normales cubren las medicinas
+  }
+  if (!LN) return;
   try {
     const pend = await LN.getPending();
     if (pend && pend.notifications && pend.notifications.length) await LN.cancel({ notifications: pend.notifications.map((n) => ({ id: n.id })) });
     if (!state.settings.notif.enabled) return;
-    const list = buildSchedule();
+    const list = buildSchedule(new Date(), conAlarma);
     if (list.length) await LN.schedule({ notifications: list });
   } catch (e) { console.warn('Avisos:', e); }
 }
@@ -287,12 +448,13 @@ function tickDue() {
   if (!state.onboarded || state.loggedOut) return;
   const now = new Date(), today = dstr(now);
   let changed = false;
+  const nuevas = [];
   for (const m of state.meds) {
     if (isTaken(m.id, today)) continue;
     const diff = now - at(today, m.time);
     const kDue = `${today}|${m.id}|due`, kLate = `${today}|${m.id}|late`;
     if (diff >= 0 && diff < 180000 && !ui.fired.has(kDue)) {
-      ui.fired.add(kDue); changed = true;
+      ui.fired.add(kDue); changed = true; nuevas.push(m);
       toast(`Hora de tomar ${m.name}`);
       webNotify('Hora de tomar tu medicina', m.name + (m.dose ? ` · ${m.dose}` : ''));
     }
@@ -302,7 +464,122 @@ function tickDue() {
       webNotify('¿Ya tomaste tu medicina?', `Aún no confirmas ${m.name}.`);
     }
   }
+  // En el navegador la alarma suena solo con la página abierta; en el APK la hace el código nativo (aunque esté cerrada)
+  if (nuevas.length && !isNative && alarmaOn()) {
+    showAlarma({ titulo: 'Hora de tomar tu medicina', texto: medsTexto(nuevas), meds: nuevas.map((m) => m.id), fecha: today });
+    Snd.start('alarma');
+  }
   if (changed) refreshLive();
+}
+
+/* ── Pantalla de alarma de medicina (encima de todo) ── */
+function showAlarma(d) {
+  const box = $('#alarma'); if (!box) return;
+  const meds = Array.isArray(d.meds) ? d.meds : [];
+  ui.alarma = { meds, fecha: d.fecha || dstr(), prueba: !!d.prueba };
+  box.innerHTML = `<div class="alarma-card">
+      <div class="alarma-icono" aria-hidden="true">${I('pill')}</div>
+      <h2 id="alarma-titulo">${esc(d.titulo || 'Hora de tomar tu medicina')}</h2>
+      <p id="alarma-texto">${esc(d.texto || '')}</p>
+      ${meds.length ? `<button class="btn btn-primary btn-block btn-xl" data-act="alarmaTomada">${I('check')} Ya la tomé</button>` : ''}
+      <button class="btn btn-soft btn-block btn-xl" data-act="alarmaSilenciar">Silenciar</button>
+    </div>`;
+  // Si la página es más ancha que la pantalla (letra muy grande en un teléfono angosto), la alarma se ajusta a lo que se ve
+  const vv = window.visualViewport;
+  box.style.width = vv && vv.width && vv.width < window.innerWidth ? `${vv.width}px` : '';
+  box.style.right = box.style.width ? 'auto' : '';
+  box.hidden = false;
+  document.body.classList.add('con-alarma');
+  const b = $('button', box); if (b) b.focus();
+}
+function hideAlarma() {
+  const box = $('#alarma'); if (!box) return;
+  box.hidden = true; box.innerHTML = ''; ui.alarma = null;
+  document.body.classList.remove('con-alarma');
+}
+async function silenciarTodo() {
+  Snd.stop();
+  const V = va();
+  if (V) { try { await V.silenciar(); } catch (e) { /* APK sin el módulo */ } }
+}
+function alarmaSilenciar() {
+  const pend = ui.alarma && ui.alarma.meds.length;
+  silenciarTodo(); hideAlarma();
+  toast(pend ? 'Alarma silenciada. Recuerda confirmar tu medicina.' : 'Alarma silenciada.');
+}
+async function alarmaTomada() {
+  const a = ui.alarma; if (!a) return;
+  for (const id of a.meds) if (medById(id) && !isTaken(id, a.fecha)) (state.log[a.fecha] ||= {})[id] = hhmm();
+  save();
+  await silenciarTodo(); hideAlarma(); refreshLive();
+  toast('Listo, confirmaste tu medicina.', 'ok');
+}
+async function probarAlarma() {
+  const V = va();
+  if (V) {
+    try {
+      const r = await V.probarAlarma({ segundos: 5 });
+      if (r && r.ok) { toast('La alarma sonará en 5 segundos. Puedes bloquear el teléfono para probarla.', 'ok'); return; }
+    } catch (e) { /* APK sin el módulo: se prueba aquí mismo */ }
+  }
+  showAlarma({ titulo: 'Prueba de alarma', texto: 'Así sonará cuando sea hora de tu medicina.', meds: [], prueba: true });
+  Snd.start('alarma');
+}
+
+/* ── Sirena de emergencia ── */
+async function sirenaIniciar({ prueba = false } = {}) {
+  ui.sirena = true;
+  const V = va();
+  let nativo = false;
+  if (V) {
+    try {
+      await V.iniciarSirena({ titulo: prueba ? 'Prueba de sirena' : '¡Emergencia! Sirena activada', texto: 'Toca para abrir VidaMayor. Aquí puedes detener la sirena.' });
+      nativo = true;
+    } catch (e) { console.warn('Sirena nativa:', e); }
+  }
+  if (!nativo) ui.sirena = Snd.start('sirena');   // navegador (o APK sin el módulo): suena aquí, con el volumen que tenga el teléfono
+  clearTimeout(ui.sirenaTimer);
+  ui.sirenaTimer = setTimeout(sirenaDetener, prueba ? 4000 : 300000);
+  if (ui.view === 'emergencia') render(true);
+}
+async function sirenaDetener() {
+  clearTimeout(ui.sirenaTimer);
+  ui.sirena = false;
+  await silenciarTodo();
+  if (ui.view === 'emergencia') render(true);
+}
+async function probarSirena() {
+  const ok = await ask({ title: 'Probar la sirena', text: 'Sonará fuerte durante 4 segundos y el volumen subirá al máximo.', ok: 'Probar', cancel: 'Ahora no' });
+  if (ok) sirenaIniciar({ prueba: true });
+}
+
+/** "Ya la tomé" tocado desde la notificación o la pantalla de alarma con la app cerrada */
+async function ingerirConfirmaciones() {
+  const V = va(); if (!V) return;
+  try {
+    const r = await V.confirmaciones();
+    let n = 0;
+    for (const c of (r && r.lista) || []) {
+      for (const id of c.meds || []) {
+        if (medById(id) && !isTaken(id, c.fecha)) { (state.log[c.fecha] ||= {})[id] = c.hora || hhmm(); n++; }
+      }
+    }
+    if (n) { save(); refreshLive(); toast('Confirmaste tu medicina desde la alarma.', 'ok'); }
+  } catch (e) { /* APK sin el módulo */ }
+}
+/** Al abrir la app: ¿hay una alarma o sirena sonando? ¿quedó algo confirmado desde la alarma? */
+async function revisarAlarmas() {
+  const V = va(); if (!V || !state.onboarded) return;
+  await ingerirConfirmaciones();
+  try {
+    const e = await V.estado();
+    if (e && e.sonando && e.modo === 'sirena') { ui.sirena = true; if (ui.view === 'emergencia') render(true); }
+    else if (e && e.sonando) showAlarma({ ...e });
+    else {
+      if (ui.sirena && !Snd.modo) { ui.sirena = false; if (ui.view === 'emergencia') render(true); }
+      if (ui.alarma && !Snd.modo) hideAlarma();
+    }
+  } catch (err) { /* APK sin el módulo */ }
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -614,6 +891,7 @@ async function crearFamilia() {
     await nubeSync();
     render(true);
     toast('Listo. Comparte el código con tu familia.', 'ok');
+    pushActivar();
   } catch (e) { toast(NUBE.errMsg(e), 'err'); }
 }
 
@@ -635,7 +913,7 @@ function joinSheet() {
         state.nube = { ...defaults().nube, rol: 'familiar', token: r.token, miembro: r.miembro, adulto: r.adulto || '', nombre };
         state.onboarded = true; state.loggedOut = false; persist(); chatReset();
         ui.remoto = { data: null, at: 0, err: '' };
-        sheet._after = () => { ui.view = 'inicio'; showApp(); enableNotifications(false).catch(() => {}); };
+        sheet._after = () => { ui.view = 'inicio'; showApp(); enableNotifications(false).catch(() => {}).then(() => pushActivar()); };
       } catch (e) { return { error: NUBE.errMsg(e) }; }
     },
   });
@@ -1344,8 +1622,13 @@ VIEWS.emergencia = () => {
   const loc = act.loc
     ? `<div class="item"><span class="icon-bubble danger">${I('pin')}</span><div class="grow"><div class="item-title">Ubicación incluida</div><div class="item-sub">Precisión aproximada: ${act.loc.acc || '?'} m</div></div><a class="btn btn-soft btn-sm" href="https://www.google.com/maps?q=${act.loc.lat},${act.loc.lng}" target="_blank" rel="noopener">Ver mapa</a></div>`
     : `<div class="item"><span class="icon-bubble">${I('pin')}</span><div class="grow"><div class="item-title">${state.settings.privacy.location ? 'Buscando tu ubicación…' : 'Ubicación no incluida'}</div><div class="item-sub">${state.settings.privacy.location ? 'Se agregará al aviso en cuanto se encuentre.' : 'Puedes permitirla en Mi perfil → Privacidad.'}</div></div></div>`;
+  const sirenaBtn = ui.sirena
+    ? `<button class="btn btn-danger btn-block btn-xl sirena-on" style="margin-top:.9rem" data-act="sirenaToggle" aria-live="polite">${I('bell')} Silenciar la sirena</button>`
+    : state.settings.notif.sirena !== false
+      ? `<button class="btn btn-line btn-block btn-xl" style="margin-top:.9rem" data-act="sirenaToggle">${I('bell')} Sonar la sirena</button>` : '';
   return `${topbar()}<div class="page">
     <div class="banner alert" role="alert">${I('alert')}<div>Aviso de emergencia registrado a las ${t12(hhmm(new Date(act.at)))}</div></div>
+    ${sirenaBtn}
     <a class="btn btn-danger btn-block btn-xl" style="margin-top:.9rem" href="tel:911">${I('phone')} Llamar al 911</a>
     ${esAdulto() ? nubeEstadoAlerta(act) : ''}
     <section class="card"><div class="card-head">${I('users')}Avisar a tus contactos ahora</div>${rows}</section>
@@ -1369,6 +1652,7 @@ async function askSOS() {
   save();
   scheduleSync(0);
   ui.view = 'emergencia';
+  if (state.settings.notif.sirena !== false) sirenaIniciar();   // sube el volumen y suena la sirena (también se puede silenciar)
   render();
   if (state.settings.privacy.location) {
     try {
@@ -1455,6 +1739,10 @@ VIEWS.perfil = () => {
     <section class="card" style="margin-top:.4rem">
       ${sw('notif.enabled', 'Avisos de medicinas y citas', webNote, s.notif.enabled)}
       ${sw('notif.followUp', 'Recordarme si olvido confirmar', 'Un segundo aviso a los 30 minutos.', s.notif.followUp)}
+      ${sw('notif.alarm', 'Alarma sonora para las medicinas', isNative ? 'Suena fuerte como un despertador, aunque la app esté cerrada, hasta que la silencies.' : 'Suena fuerte como un despertador. En la app del celular suena aunque esté cerrada.', s.notif.alarm)}
+      ${sw('notif.sirena', 'Sirena al pedir ayuda', 'Al presionar EMERGENCIA sube el volumen al máximo y suena una sirena fuerte.', s.notif.sirena)}
+      ${isNative && nubeOn() && esAdulto() ? sw('notif.push', 'Avisos de mi familia', 'Te avisan de sus mensajes aunque la app esté cerrada.', s.notif.push !== false) : ''}
+      <div class="test-row"><button class="btn btn-soft btn-sm" data-act="probarAlarma">${I('bell')} Probar alarma</button><button class="btn btn-soft btn-sm" data-act="probarSirena">${I('alert')} Probar sirena</button></div>
     </section>
 
     <h2 class="section-title">Tamaño de letra</h2>
@@ -1637,6 +1925,7 @@ function takeMed(id) {
   (state.log[today] ||= {})[id] = hhmm();
   save(); render(true);
   toast(`Listo, confirmaste ${m.name}.`, 'ok');
+  if (ui.alarma && ui.alarma.meds.length && ui.alarma.meds.every((x) => isTaken(x, ui.alarma.fecha))) { silenciarTodo(); hideAlarma(); }
 }
 function logout() { state.loggedOut = true; save(); showWelcome(); }
 async function resetAll() {
@@ -1667,9 +1956,14 @@ const ACTIONS = {
   addFamily: () => familySheet(),
   editFamily: (el) => familySheet(el.dataset.id),
   askSOS: () => askSOS(),
+  sirenaToggle: () => (ui.sirena ? sirenaDetener() : sirenaIniciar()),
+  alarmaTomada: () => alarmaTomada(),
+  alarmaSilenciar: () => alarmaSilenciar(),
+  probarAlarma: () => probarAlarma(),
+  probarSirena: () => probarSirena(),
   resolveAlert: (el) => {
     const a = state.alerts.find((x) => x.id === el.dataset.id); if (!a) return;
-    a.resolvedAt = new Date().toISOString(); save(); scheduleSync(0); render(true); toast('Alerta cerrada. Me alegra que estés bien.', 'ok');
+    a.resolvedAt = new Date().toISOString(); save(); scheduleSync(0); sirenaDetener(); render(true); toast('Alerta cerrada. Me alegra que estés bien.', 'ok');
   },
   shareLocationNow: () => shareLocationNow(),
   pickProfilePhoto: async () => { const p = await pickPhoto(); if (p) { state.profile.photo = p; save(); render(true); } },
@@ -1788,6 +2082,14 @@ async function onSwitch(el) {
     } else { state.settings.notif.enabled = false; save(); toast('Avisos desactivados.'); }
     render(true); return;
   }
+  if (id === 'notif.push') {
+    state.settings.notif.push = !!on; save();
+    if (on) {
+      const ok = await pushActivar();
+      toast(ok ? 'Avisos de tu familia activados.' : 'No se pudieron activar. Revisa que la app tenga permiso para notificaciones.', ok ? 'ok' : 'err');
+    } else { await pushQuitar(); toast('Avisos de tu familia desactivados.'); }
+    render(true); return;
+  }
   setPath(state.settings, id, on); save();
 }
 
@@ -1832,6 +2134,7 @@ function showApp() {
   render();
   scheduleReminders();
   nubeKick();
+  if (ui.pushPendiente) { const t = ui.pushPendiente; ui.pushPendiente = ''; pushAbierto({ data: { tipo: t } }); }
 }
 function showWelcome() {
   const first = !state.onboarded;
@@ -1877,6 +2180,34 @@ function setupNative() {
   if (LN && state.settings.notif.enabled) {
     LN.createChannel({ id: CHANNEL, name: 'Recordatorios', description: 'Medicinas y citas', importance: 5, visibility: 1, vibration: true }).catch(() => {});
   }
+  const V = va();
+  if (V && V.addListener) {
+    try {
+      // Suena la alarma de una medicina (con la app abierta): se muestra la pantalla grande
+      V.addListener('alarma', (d) => {
+        if (!d) return;
+        if (d.modo === 'sirena') { ui.sirena = true; if (ui.view === 'emergencia') render(true); }
+        else showAlarma(d);
+      });
+      // Se silenció (aquí, en la notificación o en la pantalla de bloqueo) o terminó el tiempo
+      V.addListener('alarmaFin', (d) => {
+        if (d && d.modo === 'sirena') { ui.sirena = false; clearTimeout(ui.sirenaTimer); if (ui.view === 'emergencia') render(true); }
+        else hideAlarma();
+        ingerirConfirmaciones();
+      });
+    } catch (e) { /* APK sin el módulo */ }
+  }
+  const PN = plug('PushNotifications');
+  if (PN && PN.addListener) {
+    try {
+      PN.addListener('registration', (t) => pushGuardar(t && t.value));
+      PN.addListener('registrationError', (e) => console.warn('Push:', e));
+      PN.addListener('pushNotificationReceived', (n) => pushRecibido(n));
+      PN.addListener('pushNotificationActionPerformed', (a) => pushAbierto(a && a.notification));
+    } catch (e) { /* APK sin el módulo */ }
+  }
+  revisarAlarmas();
+  pushActivar({ pedir: false });   // si ya dio permiso, se vuelve a registrar (los tokens pueden cambiar)
 }
 
 function boot() {
@@ -1888,7 +2219,7 @@ function boot() {
   setupNative();
   setInterval(() => { if (!document.hidden) { tickDue(); refreshLive(); } }, 30000);
   setInterval(nubeTick, 6000);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) chatParar(); else { tickDue(); refreshLive(); scheduleReminders(); nubeKick(); } });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) chatParar(); else { tickDue(); refreshLive(); scheduleReminders(); nubeKick(); revisarAlarmas(); } });
 }
 boot();
 })();
