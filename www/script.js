@@ -99,9 +99,11 @@ const TYPES = {
 function defaults() {
   return {
     v: 1, onboarded: false, loggedOut: false,
+    plan: 'gratis',  // plan de muestra que la persona se asigna a mano (ver sección 3b)
     profile: { name: '', age: '', phone: '', photo: '', doctorName: '', doctorPhone: '', medicalInfo: '' },
     settings: {
       size: 'normal',
+      tema: 'verde',
       notif: { enabled: false, followUp: true, alarm: true, sirena: true, push: true },
       privacy: { meds: true, appts: true, location: false },
     },
@@ -125,12 +127,19 @@ function merge(base, saved) {
   return base;
 }
 let memoryOnly = null; // si el teléfono no deja guardar, se usa memoria
+/** Datos guardados -> estado. Quien ya usaba la app antes de que existieran los planes conserva todas sus
+    funciones (plan Premium): una actualización nunca le quita el botón de emergencia ni la alarma. */
+function fromSaved(saved) {
+  const st = merge(defaults(), saved);
+  if (saved && saved.onboarded && saved.plan === undefined) st.plan = 'premium';
+  return st;
+}
 function load() {
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) return merge(defaults(), JSON.parse(raw));
+    if (raw) return fromSaved(JSON.parse(raw));
   } catch (e) { /* sin almacenamiento */ }
-  return memoryOnly ? merge(defaults(), memoryOnly) : defaults();
+  return memoryOnly ? fromSaved(memoryOnly) : defaults();
 }
 let state = load();
 /** Guarda en el teléfono (sin avisar a la nube ni reprogramar recordatorios) */
@@ -161,6 +170,64 @@ function medStatus(m, now = new Date()) {
   if (diff > 30 * 60000) return { key: 'late', due };
   if (diff >= 0) return { key: 'due', due };
   return { key: 'soon', due };
+}
+
+/* ═══════════════════════════════════════════════════════════
+   3b. Planes
+   Por ahora son de muestra (mientras se revisa la app para Google Play): cada persona se asigna
+   el que quiera, no se cobra nada y no hay servidor de por medio. Para cambiar qué abre cada plan
+   basta con editar FUN; los textos de PLANES son los de la tabla de precios.
+   ═══════════════════════════════════════════════════════════ */
+const PLANES = [
+  { id: 'gratis', nombre: 'Gratis', precio: 0, color: '#4F9A3C',
+    dice: 'Contacto familiar, recordatorios básicos y confirmación de bienestar.',
+    nuevo: ['1 contacto de confianza (en tu lista de emergencia y en tu familia conectada)', 'Aviso a la hora de cada medicina', 'Tu familia ve si ya tomaste tus medicinas'] },
+  { id: 'basico', nombre: 'Básico', precio: 50, color: '#1E6FCF',
+    dice: 'Recordatorios personalizados, historial de confirmaciones y comunicación familiar.',
+    nuevo: ['Alarma sonora y aviso si olvidas confirmar', 'Agenda de citas y actividades con aviso', 'Historial de confirmaciones', 'Mensajes y notas de voz con tu familia'] },
+  { id: 'familiar', nombre: 'Familiar', precio: 100, color: '#8E3FB5',
+    dice: 'Ubicación, botón de emergencia, alertas familiares y todas las funciones anteriores.',
+    nuevo: ['Compartir tu ubicación', 'Botón de emergencia con sirena', 'Alertas a tu familia conectada'] },
+  { id: 'premium', nombre: 'Premium', precio: 150, color: '#D9780B',
+    dice: 'Todas las funciones, mayor personalización, varios contactos de confianza y soporte prioritario.',
+    nuevo: ['Varios contactos de confianza', 'Colores de la app a tu gusto', 'Soporte prioritario'] },
+];
+const PLAN_POR_ID = Object.fromEntries(PLANES.map((p, nivel) => [p.id, { ...p, nivel }]));
+const precioTxt = (p) => (p.precio ? `$${p.precio}/mes` : '$0');
+const PLAN_NOTA = 'Los planes son de muestra por el momento, mientras se lleva a cabo el proceso de revisión de la aplicación para poder subirla a Play Store. No se cobra nada: elige el que quieras.';
+/** Plan mínimo que abre cada función (y cómo se llama en los avisos) */
+const FUN = {
+  alarma:      { plan: 'basico',   nombre: 'la alarma sonora de las medicinas' },
+  seguimiento: { plan: 'basico',   nombre: 'el aviso si olvidas confirmar tu medicina' },
+  agenda:      { plan: 'basico',   nombre: 'la agenda de citas y actividades' },
+  historial:   { plan: 'basico',   nombre: 'el historial de confirmaciones' },
+  chat:        { plan: 'basico',   nombre: 'los mensajes y notas de voz con tu familia' },
+  ubicacion:   { plan: 'familiar', nombre: 'la ubicación compartida con tu familia' },
+  sos:         { plan: 'familiar', nombre: 'el botón de emergencia con sirena y aviso a tu familia' },
+  contactos:   { plan: 'premium',  nombre: 'varios contactos de confianza' },
+  temas:       { plan: 'premium',  nombre: 'los colores de la app a tu gusto' },
+};
+/** Con quién se puede contar de soporte prioritario (Premium). Pon aquí un WhatsApp (solo dígitos, con lada: 521…) y/o un correo. */
+const SOPORTE = { whatsapp: '', correo: '' };
+const TEMAS = [
+  { id: 'verde', nombre: 'Verde', color: '#2E7D74' },
+  { id: 'azul', nombre: 'Azul', color: '#2A62A8' },
+  { id: 'morado', nombre: 'Morado', color: '#6544A5' },
+  { id: 'terracota', nombre: 'Terracota', color: '#B4540F' },
+];
+const nivelDe = (id) => (PLAN_POR_ID[id] || PLAN_POR_ID.gratis).nivel;
+const planId = () => (PLAN_POR_ID[state.plan] ? state.plan : 'gratis');
+const miPlan = () => PLAN_POR_ID[planId()];
+const can = (f) => miPlan().nivel >= nivelDe(FUN[f].plan);
+const maxContactos = () => (can('contactos') ? Infinity : 1);
+/** ¿Se comparte la ubicación? Hace falta el permiso de la persona Y un plan que la incluya */
+const ubicOn = () => !!(state.settings.privacy.location && can('ubicacion'));
+const temaActivo = () => (can('temas') && TEMAS.some((t) => t.id === state.settings.tema) ? state.settings.tema : 'verde');
+function aplicarTema() {
+  const t = temaActivo();
+  document.documentElement.dataset.tema = t;
+  const m = document.querySelector('meta[name="theme-color"]');
+  if (m) m.setAttribute('content', ({ verde: '#FBF6EE', azul: '#F4F8FC', morado: '#F8F5FC', terracota: '#FBF3EA' })[t]);
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -247,7 +314,7 @@ const PUSH_CANALES = [
   { id: 'vm-emergencia', name: 'Emergencias de la familia', description: 'Cuando alguien de tu familia pide ayuda', importance: 5, visibility: 1, vibration: true, lights: true, sound: 'vm_sirena.wav' },
   { id: 'vm-mensajes', name: 'Mensajes de la familia', description: 'Mensajes y notas de voz', importance: 4, visibility: 1, vibration: true },
 ];
-const pushQuiere = () => isNative && nubeOn() && (esAdulto() || esFamiliar()) && state.settings.notif.push !== false;
+const pushQuiere = () => isNative && nubeOn() && ((esAdulto() && can('chat')) || esFamiliar()) && state.settings.notif.push !== false;   // la persona mayor solo recibe avisos de mensajes (plan Básico o más)
 /** Pide permiso, crea los canales y registra este teléfono en Firebase (el token llega por el evento 'registration') */
 async function pushActivar({ pedir = true } = {}) {
   const PN = plug('PushNotifications'), V = va();
@@ -370,7 +437,8 @@ const Snd = (() => {
 
 /** Plugin nativo de alarma y sirena (solo existe en el APK) */
 const va = () => plug('VidaAudio');
-const alarmaOn = () => !!(state.settings.notif.enabled && state.settings.notif.alarm);
+const alarmaOn = () => !!(state.settings.notif.enabled && state.settings.notif.alarm && can('alarma'));
+const seguimientoOn = () => !!(state.settings.notif.followUp && can('seguimiento'));
 
 /** Medicinas pendientes agrupadas por día y hora (varias medicinas a la misma hora = un solo aviso) */
 function medSlots(now, dias) {
@@ -407,11 +475,11 @@ function buildSchedule(now = new Date(), conAlarma = false) {
   };
   for (const x of medSlots(now, 7)) {
     if (!conAlarma) push(`med|${x.date}|${x.time}`, x.when, 'Hora de tomar tu medicina', medsTexto(x.meds), 'med');
-    if (state.settings.notif.followUp) {
+    if (seguimientoOn()) {
       push(`medf|${x.date}|${x.time}`, new Date(x.when.getTime() + 30 * 60000), '¿Ya tomaste tu medicina?', `Aún no la confirmas: ${x.meds.map((m) => m.name).join(', ')}. Ábrela y presiona "Ya lo tomé".`, 'medf');
     }
   }
-  for (const a of state.appts) {
+  for (const a of can('agenda') ? state.appts : []) {
     const when = at(a.date, a.time);
     if (when - now > 30 * 86400000) continue;
     const lead = new Date(when.getTime() - 3600000);
@@ -458,7 +526,7 @@ function tickDue() {
       toast(`Hora de tomar ${m.name}`);
       webNotify('Hora de tomar tu medicina', m.name + (m.dose ? ` · ${m.dose}` : ''));
     }
-    if (diff >= 1800000 && diff < 1980000 && !ui.fired.has(kLate) && state.settings.notif.followUp) {
+    if (diff >= 1800000 && diff < 1980000 && !ui.fired.has(kLate) && seguimientoOn()) {
       ui.fired.add(kLate); changed = true;
       toast(`Aún no confirmas ${m.name}`, 'err');
       webNotify('¿Ya tomaste tu medicina?', `Aún no confirmas ${m.name}.`);
@@ -618,6 +686,30 @@ const bindFld = (label, bind, value, { type = 'text', ph = '', ac = 'off' } = {}
 const sw = (id, title, desc, checked) =>
   `<div class="switch-row"><div class="txt"><div class="t">${esc(title)}</div>${desc ? `<div class="d">${esc(desc)}</div>` : ''}</div><label class="switch"><input type="checkbox" data-switch="${id}" ${checked ? 'checked' : ''} aria-label="${esc(title)}"><span class="track"></span></label></div>`;
 
+/** Tarjeta que explica que una función viene en otro plan */
+function lockCard(f, titulo, texto, { nota = '', extra = '' } = {}) {
+  const p = PLAN_POR_ID[FUN[f].plan];
+  return `<section class="card lock-card">
+    <div class="lock-ico">${I('lock', 'lg')}</div>
+    <h2 class="lock-title">${esc(titulo)}</h2>
+    <p class="muted">${esc(texto)}</p>
+    <p><span class="plan-chip" style="--pc:${p.color}"><i></i>Desde el plan ${esc(p.nombre)} · ${precioTxt(p)}</span></p>
+    ${nota ? `<p class="small muted">${esc(nota)}</p>` : ''}
+    <button class="btn btn-primary btn-block" data-act="go" data-view="planes">Ver planes</button>${extra}
+  </section>`;
+}
+/** Fila de ajustes bloqueada por el plan (en lugar del interruptor) */
+const lockSw = (title, f) => `<div class="switch-row is-lock"><div class="txt"><div class="t">${esc(title)}</div><div class="d">Desde el plan ${esc(PLAN_POR_ID[FUN[f].plan].nombre)}</div></div><button class="btn btn-soft btn-sm" data-act="go" data-view="planes" aria-label="Ver planes: ${esc(title)}">${I('lock', 'sm')} Ver planes</button></div>`;
+/** Se tocó algo que el plan no incluye: se explica y se ofrece ir a los planes */
+async function avisarPlan(f) {
+  const p = PLAN_POR_ID[FUN[f].plan];
+  const txt = f === 'contactos'
+    ? `Tu plan permite 1 contacto de confianza. Para tener varios necesitas el plan ${p.nombre} (${precioTxt(p)}).`
+    : `Para tener ${FUN[f].nombre} necesitas el plan ${p.nombre} (${precioTxt(p)}) o uno superior.`;
+  const ok = await ask({ title: 'Viene en otro plan', text: `${esc(txt)} Por ahora los planes son de muestra: puedes cambiarlo tú mismo.`, ok: 'Ver planes', cancel: 'Ahora no' });
+  if (ok) go('planes');
+}
+
 let toastTimer = null;
 function toast(msg, kind = '') {
   const t = $('#toast');
@@ -727,7 +819,7 @@ function computeNotices(now = new Date()) {
     else if (s.key === 'due') out.push({ kind: 'due', icon: 'pill', title: `${t12(m.time)} — Hora de tomar medicamento`, sub, medId: m.id });
     else if (s.key === 'soon' && s.due - now <= 3600000) out.push({ kind: 'info', icon: 'pill', title: `${t12(m.time)} — Medicamento ${rel(s.due - now)}`, sub });
   }
-  for (const a of apptsOn(dstr(now))) {
+  for (const a of can('agenda') ? apptsOn(dstr(now)) : []) {
     const when = at(a.date, a.time);
     if (when < now) continue;
     const t = TYPES[a.type] || TYPES.cita;
@@ -765,9 +857,10 @@ function buildResumen() {
   const taken = state.log[today] || {};
   return {
     fecha: today,
+    plan: planId(),   // el familiar necesita saber qué incluye el plan (p. ej. si hay mensajes)
     telefono: state.profile.phone || '',
     meds: [...state.meds].sort(byTime).map((m) => ({ name: m.name, dose: m.dose || '', time: m.time, takenAt: taken[m.id] || null })),
-    appts: apptsOn(today).map((a) => ({ title: a.title, place: a.place || '', time: a.time, type: a.type })),
+    appts: can('agenda') ? apptsOn(today).map((a) => ({ title: a.title, place: a.place || '', time: a.time, type: a.type })) : null,
   };
 }
 
@@ -786,10 +879,10 @@ async function nubeSync() {
   try {
     for (const a of state.alerts.slice(0, 5)) {
       if (!a.cloud && !a.resolvedAt) {
-        const r = await NUBE.rpc('adulto_pedir_ayuda', { p_llave: L, p_ubicacion: priv.location && a.loc ? a.loc : null });
-        a.cloud = r.alerta; a.locSent = !!(priv.location && a.loc); persist();
+        const r = await NUBE.rpc('adulto_pedir_ayuda', { p_llave: L, p_ubicacion: ubicOn() && a.loc ? a.loc : null });
+        a.cloud = r.alerta; a.locSent = !!(ubicOn() && a.loc); persist();
       }
-      if (a.cloud && !a.resolvedAt && priv.location && a.loc && !a.locSent) {
+      if (a.cloud && !a.resolvedAt && ubicOn() && a.loc && !a.locSent) {
         await NUBE.rpc('adulto_alerta_ubicacion', { p_llave: L, p_alerta: a.cloud, p_ubicacion: a.loc });
         a.locSent = true; persist();
       }
@@ -800,8 +893,8 @@ async function nubeSync() {
     }
     const r = await NUBE.rpc('adulto_sincronizar', {
       p_llave: L, p_nombre: state.profile.name || '',
-      p_privacidad: { meds: !!priv.meds, appts: !!priv.appts, location: !!priv.location },
-      p_resumen: buildResumen(), p_ubicacion: priv.location ? state.location : null,
+      p_privacidad: { meds: !!priv.meds, appts: !!priv.appts, location: ubicOn() },
+      p_resumen: buildResumen(), p_ubicacion: ubicOn() ? state.location : null,
     });
     ui.nube.err = '';
     nubeAplicar(r);
@@ -925,6 +1018,7 @@ function limpiarTodo(aviso = '') {
   memoryOnly = null;
   state = defaults();
   document.documentElement.dataset.size = 'normal';
+  aplicarTema();
   ui.view = 'inicio'; ui.mode = 'adulto';
   ui.nube.miembros = []; ui.nube.alertas = []; ui.nube.err = ''; ui.remoto = { data: null, at: 0, err: '' }; chatReset();
   scheduleReminders();
@@ -950,9 +1044,14 @@ function chatNuevo() {
 const chatMio = (m) => (esAdulto() ? m.autor === 'adulto' : m.autor === state.nube.miembro);
 const chatSinLeer = () => ui.chat.msgs.filter((m) => m.seq > (state.nube.chatVisto || 0) && !chatMio(m)).length;
 /** ¿Hay con quién chatear? (el adulto, con al menos un familiar autorizado; el familiar, ya autorizado) */
-const chatDisponible = () => nubeOn() && (esAdulto()
+const chatDisponible = () => nubeOn() && chatPlan() && (esAdulto()
   ? ui.nube.miembros.some((m) => m.autorizado) || ui.chat.msgs.length > 0
   : esFamiliar() && !!(ui.remoto.data && ui.remoto.data.autorizado));
+/** Plan de la persona a la que ve el familiar (viaja en su resumen). Una versión anterior, sin planes, cuenta como completa. */
+const planRemoto = () => { const p = ui.remoto.data && ui.remoto.data.resumen && ui.remoto.data.resumen.plan; return PLAN_POR_ID[p] ? p : 'premium'; };
+const remotoCan = (f) => nivelDe(planRemoto()) >= nivelDe(FUN[f].plan);
+/** Los mensajes dependen del plan de la persona mayor: sin plan Básico no hay chat para ninguno de los dos */
+const chatPlan = () => (esAdulto() ? can('chat') : remotoCan('chat'));
 function chatRpc(fn, args = {}, opts) {
   const quien = esAdulto() ? { p_llave: state.nube.llave } : { p_token: state.nube.token };
   return NUBE.rpc(`${esAdulto() ? 'adulto' : 'familiar'}_chat_${fn}`, { ...quien, ...args }, opts);
@@ -963,7 +1062,7 @@ function chatReset() { chatParar(); ui.chat = chatNuevo(); ui.chatDisp = undefin
 let chatBusy = false, chatAgain = false;
 async function chatPoll({ force = false } = {}) {
   const C = ui.chat;
-  if (!nubeOn() || !(esAdulto() || esFamiliar())) return;
+  if (!nubeOn() || !(esAdulto() || esFamiliar()) || !chatPlan()) return;
   if (!force && (C.off || !chatDisponible())) return;
   if (chatBusy) { chatAgain = true; return; }
   chatBusy = true;
@@ -1328,7 +1427,11 @@ function chatAfterRender(top, estabaAbajo, keepScroll) {
 }
 /** Botón para entrar al chat (Inicio, Familia y panel familiar) */
 function chatEntry() {
-  if (!chatDisponible()) return '';
+  if (!chatDisponible()) {
+    // conectada con su familia pero sin plan para chatear: se ofrece, no se esconde
+    return nubeOn() && esAdulto() && !can('chat')
+      ? `<button class="chat-entry is-lock" data-act="go" data-view="planes">${I('lock')}<div class="grow"><div class="item-title">Mensajes y notas de voz</div><div class="item-sub">Desde el plan ${PLAN_POR_ID[FUN.chat.plan].nombre}</div></div>${I('chevR')}</button>` : '';
+  }
   const n = chatSinLeer();
   return `<button class="chat-entry" data-act="abrirChat">${I('msg')}<div class="grow"><div class="item-title">Mensajes</div><div class="item-sub chat-entry-sub">${chatEntrySub(n)}</div></div><span class="badge chat-badge" ${n ? '' : 'hidden'}>${n}</span>${I('chevR')}</button>`;
 }
@@ -1408,7 +1511,12 @@ VIEWS.inicio = () => {
     ${cardDayStatus(now)}
     ${quickTiles()}
     ${chatEntry()}
-    <button class="sos-wide" data-act="askSOS">${I('alert')} EMERGENCIA</button>
+    ${can('sos')
+      ? `<button class="sos-wide" data-act="askSOS">${I('alert')} EMERGENCIA</button>`
+      : `<section class="card"><div class="card-head">${I('alert')}Emergencia</div>
+          <p class="small muted">El botón con sirena y aviso a tu familia viene desde el plan ${PLAN_POR_ID[FUN.sos.plan].nombre}. Mientras tanto puedes llamar al 911.</p>
+          <a class="btn btn-danger btn-block btn-xl" style="margin-top:.7rem" href="tel:911">${I('phone')} Llamar al 911</a>
+          <button class="btn btn-soft btn-block" style="margin-top:.6rem" data-act="go" data-view="planes">${I('lock')} Ver planes</button></section>`}
   </div>`;
 };
 
@@ -1437,6 +1545,7 @@ function cardNextMed(now) {
 }
 function cardNextAppt(now) {
   const head = `<div class="card-head">${I('calendar')}Próxima cita</div>`;
+  if (!can('agenda')) return `<section class="card">${head}<p class="muted">La agenda de citas viene desde el plan ${PLAN_POR_ID[FUN.agenda.plan].nombre}.</p><button class="btn btn-soft btn-block" style="margin-top:.7rem" data-act="go" data-view="planes">${I('lock')} Ver planes</button></section>`;
   const a = upcomingAppts(now)[0];
   if (!a) return `<section class="card">${head}<p class="muted">No tienes citas próximas.</p><button class="btn btn-soft btn-block" style="margin-top:.7rem" data-act="addAppt">${I('plus')} Agregar cita</button></section>`;
   const t = TYPES[a.type] || TYPES.cita;
@@ -1471,12 +1580,15 @@ function quickTiles() {
   const call = c
     ? `<a class="tile sky" href="tel:${digits(c.phone)}">${I('phone')}Llamar a ${esc(firstName(c.name))}<small>${esc(c.relation || 'Familiar')}</small></a>`
     : `<button class="tile sky" data-act="go" data-view="familia">${I('users')}Agregar familiar<small>Para llamar rápido</small></button>`;
-  const loc = state.location ? `Compartida ${rel(new Date(state.location.at) - new Date())}` : 'Sin compartir';
+  const loc = !can('ubicacion') ? `Plan ${PLAN_POR_ID[FUN.ubicacion.plan].nombre}` : state.location ? `Compartida ${rel(new Date(state.location.at) - new Date())}` : 'Sin compartir';
   return `<div class="quick">${call}<button class="tile peach" data-act="go" data-view="ubicacion">${I('pin')}Mi ubicación<small>${loc}</small></button></div>`;
 }
 
 /* ── Agenda ── */
 VIEWS.agenda = () => {
+  if (!can('agenda')) {
+    return `${topbar()}<div class="page"><h1 class="page-title">Agenda</h1>${lockCard('agenda', 'Agenda de citas y actividades', 'Guarda tus citas médicas y actividades y recibe un aviso antes de cada una.', { nota: state.appts.length ? 'Tus citas guardadas se conservan y volverán a verse con ese plan o con uno superior.' : '' })}</div>`;
+  }
   const { y, m } = ui.cal;
   const first = new Date(y, m, 1), days = new Date(y, m + 1, 0).getDate(), today = dstr();
   const byDate = {};
@@ -1547,6 +1659,7 @@ VIEWS.medicinas = () => {
     <h1 class="page-title">Medicinas</h1>
     <p class="lead">${meds.length ? `${done.length} de ${meds.length} tomadas` : 'Registra tus medicinas y su hora'}</p>
     ${body}
+    <button class="btn btn-line btn-block" style="margin-top:1rem" data-act="go" data-view="historial">${I(can('historial') ? 'clock' : 'lock')} Historial de confirmaciones${can('historial') ? '' : ` · plan ${PLAN_POR_ID[FUN.historial.plan].nombre}`}</button>
     <button class="btn btn-primary btn-block btn-xl fab-row" data-act="addMed">${I('plus')} Agregar medicamento</button>
   </div>`;
 };
@@ -1574,6 +1687,7 @@ VIEWS.familia = () => {
     ${chatEntry()}
     ${cards}
     <button class="btn btn-primary btn-block btn-xl fab-row" data-act="addFamily">${I('plus')} Agregar familiar</button>
+    ${state.family.length >= maxContactos() ? `<p class="small muted" style="text-align:center;margin-top:.6rem">Tu plan permite 1 contacto de confianza. <button class="linklike" data-act="go" data-view="planes">Ver planes</button></p>` : ''}
     ${conectar}
   </div>`;
 };
@@ -1592,6 +1706,14 @@ function waLink(phone, text) {
 }
 VIEWS.emergencia = () => {
   const act = activeAlert();
+  if (!act && !can('sos')) {   // con una alerta ya activa se muestra siempre, aunque cambie el plan
+    return `${topbar()}<div class="page">
+      <h1 class="page-title">Emergencia</h1>
+      <p class="lead">Si necesitas ayuda urgente, llama al 911.</p>
+      <a class="btn btn-danger btn-block btn-xl" style="margin-top:.8rem" href="tel:911">${I('phone')} Llamar al 911</a>
+      <div style="margin-top:1rem">${lockCard('sos', 'Botón de emergencia', 'Con un toque suena una sirena fuerte y se avisa a tu familia conectada, con tu ubicación si tú lo permites.')}</div>
+    </div>`;
+  }
   const past = state.alerts.filter((a) => a.resolvedAt).slice(0, 5);
   const history = past.length ? `<h2 class="section-title">Alertas anteriores</h2><section class="card" style="margin-top:.4rem">${past.map((a) => `<div class="item"><span class="icon-bubble">${I('clock')}</span><div class="grow"><div class="item-title">${cap(fmt(new Date(a.at), { day: 'numeric', month: 'long' }))} · ${t12(hhmm(new Date(a.at)))}</div><div class="item-sub">Resuelta a las ${t12(hhmm(new Date(a.resolvedAt)))}</div></div></div>`).join('')}</section>` : '';
   if (!act) {
@@ -1621,7 +1743,7 @@ VIEWS.emergencia = () => {
     : `<p class="muted" style="padding:.6rem 0">No tienes contactos de emergencia. Llama al 911 o agrégalos en la sección Familia.</p>`;
   const loc = act.loc
     ? `<div class="item"><span class="icon-bubble danger">${I('pin')}</span><div class="grow"><div class="item-title">Ubicación incluida</div><div class="item-sub">Precisión aproximada: ${act.loc.acc || '?'} m</div></div><a class="btn btn-soft btn-sm" href="https://www.google.com/maps?q=${act.loc.lat},${act.loc.lng}" target="_blank" rel="noopener">Ver mapa</a></div>`
-    : `<div class="item"><span class="icon-bubble">${I('pin')}</span><div class="grow"><div class="item-title">${state.settings.privacy.location ? 'Buscando tu ubicación…' : 'Ubicación no incluida'}</div><div class="item-sub">${state.settings.privacy.location ? 'Se agregará al aviso en cuanto se encuentre.' : 'Puedes permitirla en Mi perfil → Privacidad.'}</div></div></div>`;
+    : `<div class="item"><span class="icon-bubble">${I('pin')}</span><div class="grow"><div class="item-title">${ubicOn() ? 'Buscando tu ubicación…' : 'Ubicación no incluida'}</div><div class="item-sub">${ubicOn() ? 'Se agregará al aviso en cuanto se encuentre.' : 'Puedes permitirla en Mi perfil → Privacidad.'}</div></div></div>`;
   const sirenaBtn = ui.sirena
     ? `<button class="btn btn-danger btn-block btn-xl sirena-on" style="margin-top:.9rem" data-act="sirenaToggle" aria-live="polite">${I('bell')} Silenciar la sirena</button>`
     : state.settings.notif.sirena !== false
@@ -1639,12 +1761,13 @@ VIEWS.emergencia = () => {
   </div>`;
 };
 async function askSOS() {
+  if (!can('sos')) { avisarPlan('sos'); return; }
   let text;
   if (esAdulto() && state.family.length) text = 'Se avisará a tu familia conectada y podrás llamar o escribir a tus contactos con un toque.';
   else if (esAdulto()) text = 'Se avisará a tu familia conectada. También podrás llamar al 911.';
   else if (state.family.length) text = 'Podrás llamar o escribir a tus contactos con un toque, o llamar al 911.';
   else text = 'Aún no tienes contactos de emergencia. Podrás llamar al 911.';
-  if (state.settings.privacy.location) text += ' Se incluirá tu ubicación.';
+  if (ubicOn()) text += ' Se incluirá tu ubicación.';
   const ok = await ask({ title: '¿Necesitas ayuda de emergencia?', text, ok: 'Sí, pedir ayuda', cancel: 'No, cancelar', danger: true });
   if (!ok) return;
   const a = { id: uid(), at: new Date().toISOString(), loc: null, resolvedAt: null };
@@ -1654,7 +1777,7 @@ async function askSOS() {
   ui.view = 'emergencia';
   if (state.settings.notif.sirena !== false) sirenaIniciar();   // sube el volumen y suena la sirena (también se puede silenciar)
   render();
-  if (state.settings.privacy.location) {
+  if (ubicOn()) {
     try {
       const p = await getPosition();
       a.loc = p; state.location = p; save();
@@ -1665,6 +1788,9 @@ async function askSOS() {
 
 /* ── Ubicación ── */
 VIEWS.ubicacion = () => {
+  if (!can('ubicacion')) {
+    return `${topbar({ back: true, title: 'Ubicación', actions: false })}<div class="page">${lockCard('ubicacion', 'Compartir mi ubicación', 'Tu familia conectada puede ver dónde estás, solo cuando tú lo permitas, y se agrega a tus alertas de emergencia.')}</div>`;
+  }
   const loc = state.location, on = state.settings.privacy.location;
   const miembros = esAdulto() ? ui.nube.miembros.filter((m) => m.autorizado) : [];
   const quien = miembros.length && on
@@ -1689,6 +1815,7 @@ VIEWS.ubicacion = () => {
   </div>`;
 };
 async function shareLocationNow() {
+  if (!can('ubicacion')) { avisarPlan('ubicacion'); return; }
   if (!state.settings.privacy.location) { toast('Primero activa "Compartir mi ubicación".', 'err'); return; }
   toast('Buscando tu ubicación…');
   try {
@@ -1710,6 +1837,7 @@ VIEWS.perfil = () => {
       ${bindFld('Edad', 'profile.age', p.age, { type: 'number' })}
       ${bindFld('Mi teléfono', 'profile.phone', p.phone, { type: 'tel', ac: 'tel' })}
     </section>
+    ${planMini()}
     <section class="card">
       <div class="card-head">${I('shield')}Médico de confianza</div>
       ${bindFld('Nombre del médico', 'profile.doctorName', p.doctorName)}
@@ -1728,7 +1856,7 @@ VIEWS.perfil = () => {
       <p class="small muted">Esto aplica a tu familia conectada: tú decides qué pueden ver.</p>
       ${sw('privacy.meds', 'Mis medicinas', 'Si las tomé o están pendientes.', s.privacy.meds)}
       ${sw('privacy.appts', 'Mis citas', 'Citas y actividades de hoy.', s.privacy.appts)}
-      ${sw('privacy.location', 'Mi ubicación', 'Solo cuando yo la comparto.', s.privacy.location)}
+      ${can('ubicacion') ? sw('privacy.location', 'Mi ubicación', 'Solo cuando yo la comparto.', s.privacy.location) : lockSw('Mi ubicación', 'ubicacion')}
     </section>
     ${nubeCard()}
     <section class="card">
@@ -1738,15 +1866,20 @@ VIEWS.perfil = () => {
     <h2 class="section-title">Notificaciones</h2>
     <section class="card" style="margin-top:.4rem">
       ${sw('notif.enabled', 'Avisos de medicinas y citas', webNote, s.notif.enabled)}
-      ${sw('notif.followUp', 'Recordarme si olvido confirmar', 'Un segundo aviso a los 30 minutos.', s.notif.followUp)}
-      ${sw('notif.alarm', 'Alarma sonora para las medicinas', isNative ? 'Suena fuerte como un despertador, aunque la app esté cerrada, hasta que la silencies.' : 'Suena fuerte como un despertador. En la app del celular suena aunque esté cerrada.', s.notif.alarm)}
-      ${sw('notif.sirena', 'Sirena al pedir ayuda', 'Al presionar EMERGENCIA sube el volumen al máximo y suena una sirena fuerte.', s.notif.sirena)}
-      ${isNative && nubeOn() && esAdulto() ? sw('notif.push', 'Avisos de mi familia', 'Te avisan de sus mensajes aunque la app esté cerrada.', s.notif.push !== false) : ''}
-      <div class="test-row"><button class="btn btn-soft btn-sm" data-act="probarAlarma">${I('bell')} Probar alarma</button><button class="btn btn-soft btn-sm" data-act="probarSirena">${I('alert')} Probar sirena</button></div>
+      ${can('seguimiento') ? sw('notif.followUp', 'Recordarme si olvido confirmar', 'Un segundo aviso a los 30 minutos.', s.notif.followUp) : lockSw('Recordarme si olvido confirmar', 'seguimiento')}
+      ${can('alarma') ? sw('notif.alarm', 'Alarma sonora para las medicinas', isNative ? 'Suena fuerte como un despertador, aunque la app esté cerrada, hasta que la silencies.' : 'Suena fuerte como un despertador. En la app del celular suena aunque esté cerrada.', s.notif.alarm) : lockSw('Alarma sonora para las medicinas', 'alarma')}
+      ${can('sos') ? sw('notif.sirena', 'Sirena al pedir ayuda', 'Al presionar EMERGENCIA sube el volumen al máximo y suena una sirena fuerte.', s.notif.sirena) : lockSw('Sirena al pedir ayuda', 'sos')}
+      ${isNative && nubeOn() && esAdulto() ? (can('chat') ? sw('notif.push', 'Avisos de mi familia', 'Te avisan de sus mensajes aunque la app esté cerrada.', s.notif.push !== false) : lockSw('Avisos de mi familia', 'chat')) : ''}
+      ${can('alarma') || can('sos') ? `<div class="test-row">${can('alarma') ? `<button class="btn btn-soft btn-sm" data-act="probarAlarma">${I('bell')} Probar alarma</button>` : ''}${can('sos') ? `<button class="btn btn-soft btn-sm" data-act="probarSirena">${I('alert')} Probar sirena</button>` : ''}</div>` : ''}
     </section>
 
     <h2 class="section-title">Tamaño de letra</h2>
     <section class="card" style="margin-top:.4rem"><div class="seg" role="group" aria-label="Tamaño de letra">${sizeBtn('normal', 'Normal')}${sizeBtn('large', 'Grande')}${sizeBtn('xlarge', 'Muy grande')}</div></section>
+
+    <h2 class="section-title">Colores de la app</h2>
+    <section class="card" style="margin-top:.4rem">${can('temas')
+      ? `<div class="temas" role="group" aria-label="Colores de la app">${TEMAS.map((t) => `<button class="tema" style="--tc:${t.color}" data-act="setTema" data-id="${t.id}" aria-pressed="${temaActivo() === t.id}"><i aria-hidden="true"></i>${t.nombre}</button>`).join('')}</div>`
+      : lockSw('Elegir los colores de la app', 'temas')}</section>
 
     <h2 class="section-title">Mis datos</h2>
     <section class="card" style="margin-top:.4rem">
@@ -1769,6 +1902,98 @@ VIEWS.avisos = () => {
     <button class="btn btn-line btn-block" style="margin-top:.6rem" data-act="go" data-view="perfil">${I('bell')} Configurar notificaciones</button>
   </div>`;
 };
+
+/* ── Historial de confirmaciones ── */
+VIEWS.historial = () => {
+  const tb = topbar({ back: true, title: 'Historial', actions: false });
+  if (!can('historial')) {
+    return `${tb}<div class="page">${lockCard('historial', 'Historial de confirmaciones', 'Mira qué medicinas confirmaste cada día y a qué hora las tomaste.')}</div>`;
+  }
+  const dias = Object.keys(state.log).filter((d) => Object.keys(state.log[d] || {}).length).sort().reverse().slice(0, 30);
+  const body = dias.length ? dias.map((d) => {
+    const filas = Object.entries(state.log[d]).map(([id, hora]) => ({ m: medById(id), hora: String(hora) })).sort((a, b) => a.hora.localeCompare(b.hora));
+    return `<h2 class="section-title">${esc(dayLabel(d))}</h2><section class="card" style="margin-top:.4rem">${filas.map(({ m, hora }) =>
+      `<div class="item"><span class="icon-bubble ok">${I('check')}</span><div class="grow"><div class="item-title">${esc(m ? m.name : 'Medicina eliminada')}</div><div class="item-sub">Confirmada a las ${t12(hora)}${m && m.dose ? ` · ${esc(m.dose)}` : ''}</div></div></div>`).join('')}</section>`;
+  }).join('')
+    : `<div class="card"><div class="empty">${I('check')}<p>Todavía no hay confirmaciones.<br>Cuando presiones "Ya lo tomé", aparecerán aquí.</p></div></div>`;
+  return `${tb}<div class="page"><p class="lead">Las medicinas que confirmaste en los últimos 30 días.</p>${body}</div>`;
+};
+
+/* ── Planes ── */
+/** Resumen del plan actual (Mi perfil) */
+function planMini() {
+  const p = miPlan();
+  return `<section class="card plan-mini" style="--pc:${p.color}">
+    <div class="card-head">${I('shield')}Mi plan</div>
+    <div class="plan-head"><span class="plan-dot" aria-hidden="true"></span><div class="plan-name">${esc(p.nombre)}</div><div class="plan-price">${precioTxt(p)}</div></div>
+    <p class="small muted">${esc(p.dice)}</p>
+    <p class="small plan-nota">${esc(PLAN_NOTA)}</p>
+    <button class="btn btn-line btn-block" style="margin-top:.7rem" data-act="go" data-view="planes">Ver y cambiar de plan</button>
+  </section>`;
+}
+VIEWS.planes = () => {
+  const actual = planId();
+  const cards = PLANES.map((p, i) => {
+    const es = p.id === actual;
+    const subir = p.nivel > nivelDe(actual);
+    return `<article class="card plan-card ${es ? 'is-current' : ''}" style="--pc:${p.color}" aria-label="Plan ${esc(p.nombre)}${es ? ', tu plan actual' : ''}">
+      <div class="plan-head"><span class="plan-dot" aria-hidden="true"></span><h2 class="plan-name">${esc(p.nombre)}</h2><div class="plan-price">${precioTxt(p)}</div></div>
+      ${es ? `<p><span class="chip ok">${I('check', 'sm')} Tu plan actual</span></p>` : ''}
+      <p class="plan-dice">${esc(p.dice)}</p>
+      ${i ? `<p class="small muted">Incluye todo lo del plan ${esc(PLANES[i - 1].nombre)} y además:</p>` : '<p class="small muted">Incluye:</p>'}
+      <ul class="plan-list">${p.nuevo.map((t) => `<li>${I('check', 'sm')}<span>${esc(t)}</span></li>`).join('')}</ul>
+      ${es ? `<button class="btn btn-line btn-block" disabled aria-disabled="true">Es tu plan</button>`
+        : `<button class="btn ${subir ? 'btn-primary' : 'btn-soft'} btn-block" data-act="elegirPlan" data-id="${p.id}">Elegir el plan ${esc(p.nombre)}</button>`}
+    </article>`;
+  }).join('');
+  const premium = actual === 'premium';
+  const soporte = !premium ? '' : (SOPORTE.whatsapp || SOPORTE.correo)
+    ? `<section class="card"><div class="card-head">${I('heart')}Soporte prioritario</div><p class="small muted">Tu plan te da atención preferente. Escríbenos y te respondemos primero.</p>
+        <div class="btn-row" style="margin-top:.6rem">${SOPORTE.whatsapp ? `<a class="btn btn-primary" href="https://wa.me/${esc(SOPORTE.whatsapp)}" target="_blank" rel="noopener">WhatsApp</a>` : ''}${SOPORTE.correo ? `<a class="btn btn-soft" href="mailto:${esc(SOPORTE.correo)}?subject=Soporte%20VidaMayor">Correo</a>` : ''}</div></section>`
+    : `<section class="card"><div class="card-head">${I('heart')}Soporte prioritario</div><p class="small muted">Tu plan incluye soporte prioritario. El canal de atención se activará cuando la aplicación esté publicada.</p></section>`;
+  return `${topbar({ back: true, title: 'Planes', actions: false })}<div class="page">
+    <div class="banner nota" role="note">${I('info')}<div><strong>Planes de muestra.</strong> ${esc(PLAN_NOTA)}</div></div>
+    <p class="lead" style="margin-top:.9rem">Elige el plan que quieras. Puedes cambiarlo cuando quieras y tus datos no se borran.</p>
+    ${cards}
+    ${soporte}
+  </div>`;
+};
+
+/** Cambiar de plan (a mano, sin cobro): se explica qué se activa o se apaga */
+async function cambiarPlan(id) {
+  const nuevo = PLAN_POR_ID[id], antes = miPlan();
+  if (!nuevo || nuevo.id === antes.id) return;
+  const claves = Object.keys(FUN);
+  const ganas = claves.filter((f) => nuevo.nivel >= nivelDe(FUN[f].plan) && antes.nivel < nivelDe(FUN[f].plan)).map((f) => FUN[f].nombre);
+  const pierdes = claves.filter((f) => antes.nivel >= nivelDe(FUN[f].plan) && nuevo.nivel < nivelDe(FUN[f].plan)).map((f) => FUN[f].nombre);
+  const lista = (a) => (a.length > 1 ? `${a.slice(0, -1).join(', ')} y ${a[a.length - 1]}` : a[0]);
+  let txt = 'Es un plan de muestra: no se cobra nada.';
+  if (ganas.length) txt += ` Tendrás: ${lista(ganas)}.`;
+  if (pierdes.length) txt += ` Dejarás de tener: ${lista(pierdes)}. Tus datos no se borran: si vuelves a un plan que lo incluya, todo seguirá ahí.`;
+  const ok = await ask({ title: `¿Cambiar al plan ${nuevo.nombre}?`, text: esc(txt), ok: `Sí, plan ${nuevo.nombre}`, cancel: 'No, dejarlo igual' });
+  if (!ok) return;
+  state.plan = nuevo.id;
+  save();   // reprograma los avisos y sincroniza (la familia ve el plan nuevo)
+  await aplicarPlan();
+  render(true);
+  toast(`Ahora tienes el plan ${nuevo.nombre} (de muestra).`, 'ok');
+}
+/** Lo que depende del plan fuera de las pantallas: colores, avisos push */
+async function aplicarPlan() {
+  aplicarTema();
+  scheduleSync(0);
+  if (pushQuiere()) pushActivar({ pedir: false });
+  else if (state.nube.pushTok) await pushQuitar();
+}
+function agregarFamiliar() {
+  if (state.family.length >= maxContactos()) { avisarPlan('contactos'); return; }
+  familySheet();
+}
+/** Atrás: desde Planes se vuelve a donde se estaba (Mi perfil, una función bloqueada…) */
+function atras() {
+  if (ui.view === 'planes') go(ui.planDesde && ui.planDesde !== 'planes' ? ui.planDesde : 'perfil');
+  else go(ui.prev || 'inicio');
+}
 
 /* ── Panel familiar ── */
 /** Estado de una medicina según su hora y si ya se confirmó */
@@ -1942,18 +2167,23 @@ async function resetAll() {
 
 const ACTIONS = {
   go: (el) => go(el.dataset.view),
-  back: () => go(ui.prev || 'inicio'),
+  back: () => atras(),
+  elegirPlan: (el) => cambiarPlan(el.dataset.id),
+  setTema: (el) => {
+    if (!can('temas')) { avisarPlan('temas'); return; }
+    state.settings.tema = el.dataset.id; save(); aplicarTema(); render(true);
+  },
   takeMed: (el) => takeMed(el.dataset.id),
   undoMed: (el) => { const l = state.log[dstr()]; if (l) delete l[el.dataset.id]; save(); render(true); },
   addMed: () => medSheet(),
   editMed: (el) => medSheet(el.dataset.id),
-  addAppt: () => apptSheet(null, ui.view === 'agenda' ? ui.selDay : dstr()),
-  editAppt: (el) => apptSheet(el.dataset.id),
+  addAppt: () => (can('agenda') ? apptSheet(null, ui.view === 'agenda' ? ui.selDay : dstr()) : avisarPlan('agenda')),
+  editAppt: (el) => (can('agenda') ? apptSheet(el.dataset.id) : avisarPlan('agenda')),
   selectDay: (el) => { ui.selDay = el.dataset.date; render(true); },
   calPrev: () => { const d = new Date(ui.cal.y, ui.cal.m - 1, 1); ui.cal = { y: d.getFullYear(), m: d.getMonth() }; render(true); },
   calNext: () => { const d = new Date(ui.cal.y, ui.cal.m + 1, 1); ui.cal = { y: d.getFullYear(), m: d.getMonth() }; render(true); },
   calToday: () => { const d = new Date(); ui.cal = { y: d.getFullYear(), m: d.getMonth() }; ui.selDay = dstr(d); render(true); },
-  addFamily: () => familySheet(),
+  addFamily: () => agregarFamiliar(),
   editFamily: (el) => familySheet(el.dataset.id),
   askSOS: () => askSOS(),
   sirenaToggle: () => (ui.sirena ? sirenaDetener() : sirenaIniciar()),
@@ -2057,6 +2287,9 @@ async function onSwitch(el) {
   const id = el.dataset.switch, on = el.checked;
   if (id.startsWith('nube:')) {
     const mid = id.slice(5), m = ui.nube.miembros.find((x) => x.id === mid);
+    if (on && m && !m.autorizado && ui.nube.miembros.filter((x) => x.autorizado).length >= maxContactos()) {
+      render(true); avisarPlan('contactos'); return;   // el plan no deja autorizar a más familiares
+    }
     try {
       await NUBE.rpc('adulto_autorizar', { p_llave: state.nube.llave, p_miembro: mid, p_autorizado: on });
       if (m) { m.autorizado = on; toast(on ? `${m.nombre} ahora puede ver tu información.` : `${m.nombre} ya no puede ver tu información.`); }
@@ -2064,6 +2297,7 @@ async function onSwitch(el) {
     render(true); return;
   }
   if (id === 'privacy.location') {
+    if (on && !can('ubicacion')) { render(true); avisarPlan('ubicacion'); return; }
     if (on) {
       try {
         state.location = await getPosition();
@@ -2098,12 +2332,13 @@ async function onSwitch(el) {
    ═══════════════════════════════════════════════════════════ */
 function go(view) {
   if (ui.view === 'chat' && view !== 'chat') chatParar();
+  if (view === 'planes' && ui.view !== 'planes') ui.planDesde = ui.view;
   if (ui.view !== view && MAIN.includes(ui.view)) ui.prev = ui.view;
   ui.view = view;
   render(false);
 }
 function render(keepScroll = false) {
-  if (ui.view === 'chat' && !esAdulto() && !esFamiliar()) ui.view = 'inicio';   // el chat solo existe con familia conectada
+  if (ui.view === 'chat' && (!(esAdulto() || esFamiliar()) || !chatPlan())) ui.view = 'inicio';   // el chat solo existe con familia conectada y un plan que lo incluya
   const box = $('#view');
   const top = keepScroll ? box.scrollTop : 0;
   const family = ui.mode === 'familiar';
@@ -2173,6 +2408,7 @@ function setupNative() {
       if (sheet.open) closeSheet();
       else if (ui.view === 'chat') go(ui.prev || 'inicio');
       else if (esFamiliar()) { if (App.exitApp) App.exitApp(); }
+      else if (ui.view === 'planes') atras();
       else if (ui.view !== 'inicio') go(MAIN.includes(ui.view) ? 'inicio' : (ui.prev || 'inicio'));
       else if (App.exitApp) App.exitApp();
     });
@@ -2212,6 +2448,7 @@ function setupNative() {
 
 function boot() {
   document.documentElement.dataset.size = state.settings.size || 'normal';
+  aplicarTema();
   // Limpia registros de medicinas con más de 60 días
   const limit = dstr(addDays(new Date(), -60));
   for (const k of Object.keys(state.log)) if (k < limit) delete state.log[k];

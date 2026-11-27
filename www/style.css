@@ -70,6 +70,7 @@ a { color: var(--primary-d); font-weight: 700; }
   display: flex; align-items: center; gap: .6rem;
   padding: calc(var(--sat) + .55rem) 1rem .55rem;
   background: rgba(251, 246, 238, .94);
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
   -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
 }
 .brand { flex: 1; display: flex; align-items: center; gap: .5rem; font-weight: 800; font-size: 1.1rem; color: var(--primary-d); }
@@ -221,7 +222,7 @@ a { color: var(--primary-d); font-weight: 700; }
 .field { display: block; margin-top: .85rem; }
 .field > span, .field > .label { display: block; font-weight: 800; margin-bottom: .3rem; font-size: .95rem; }
 .input { width: 100%; min-height: 3.2rem; padding: .65rem .9rem; border-radius: 16px; border: 2px solid var(--line); background: #fff; }
-.input:focus { border-color: var(--primary); outline: none; box-shadow: 0 0 0 3px rgba(46, 125, 116, .2); }
+.input:focus { border-color: var(--primary); outline: none; box-shadow: 0 0 0 3px rgba(46, 125, 116, .2); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 22%, transparent); }
 textarea.input { min-height: 6rem; resize: vertical; }
 .form-error { color: var(--danger-d); font-weight: 800; margin-top: .8rem; }
 
@@ -354,3 +355,39 @@ body.con-alarma { overflow: hidden; }
   .alarma-card p { font-size: 1rem; margin: .4rem 0 .8rem; }
   .alarma-card .btn + .btn { margin-top: .5rem; }
 }
+
+
+/* ── Planes (de muestra) ── */
+.banner.nota { background: var(--warn-l); color: var(--warn-ink); border: 2px solid #EBCB7A; }
+.plan-head { display: flex; align-items: center; gap: .65rem; }
+.plan-dot { width: 1.1rem; height: 1.1rem; border-radius: 50%; background: var(--pc, var(--primary)); flex: none; box-shadow: 0 0 0 4px color-mix(in srgb, var(--pc, var(--primary)) 20%, transparent); }
+.plan-name { font-size: 1.3rem; font-weight: 800; flex: 1; min-width: 0; }
+.plan-price { font-size: 1.2rem; font-weight: 800; color: var(--pc, var(--primary-d)); white-space: nowrap; }
+.plan-card { border: 3px solid transparent; }
+.plan-card.is-current { border-color: var(--pc); }
+.plan-card .plan-dice { margin: .5rem 0 .6rem; font-weight: 600; }
+.plan-list { list-style: none; margin: .4rem 0 .9rem; padding: 0; display: grid; gap: .45rem; }
+.plan-list li { display: flex; gap: .55rem; align-items: flex-start; }
+.plan-list .ico { color: var(--pc, var(--ok)); margin-top: .15rem; }
+.plan-card .btn[disabled] { opacity: .7; cursor: default; }
+.plan-mini .plan-head { margin-bottom: .3rem; }
+.plan-nota { margin-top: .6rem; padding: .6rem .75rem; border-radius: 14px; background: var(--warn-l); color: var(--warn-ink); }
+.plan-chip { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; padding: .3rem .8rem; border-radius: 99px; font-weight: 800; font-size: .8rem; text-align: center; background: color-mix(in srgb, var(--pc) 14%, white); color: #23313A; }
+.plan-chip i { width: .8rem; height: .8rem; border-radius: 50%; background: var(--pc); }
+.lock-card { text-align: center; display: grid; gap: .7rem; justify-items: center; }
+.lock-ico { width: 4rem; height: 4rem; border-radius: 50%; display: grid; place-items: center; background: #EFE9DF; color: var(--ink2); }
+.lock-title { font-size: 1.3rem; font-weight: 800; }
+.lock-card .btn { width: 100%; }
+.switch-row.is-lock .btn { flex: none; }
+.chat-entry.is-lock { background: #EFE9DF; }
+.chat-entry.is-lock > .ico:first-child { color: var(--ink2); }
+.linklike { display: inline; padding: 0; background: none; border: 0; color: var(--primary-d); font: inherit; font-weight: 800; text-decoration: underline; cursor: pointer; }
+
+/* ── Colores de la app (plan Premium) ── */
+.temas { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+.tema { display: flex; align-items: center; gap: .5rem; min-width: 0; min-height: 3rem; padding: .4rem .6rem; border-radius: 16px; background: #EFE9DF; font-weight: 800; font-size: .95rem; color: var(--ink); border: 3px solid transparent; text-align: left; }
+.tema i { width: 1.3rem; height: 1.3rem; border-radius: 50%; background: var(--tc); flex: none; }
+.tema[aria-pressed="true"] { background: var(--surface); border-color: var(--tc); box-shadow: var(--shadow); }
+html[data-tema="azul"] { --bg: #F4F8FC; --primary: #2A62A8; --primary-d: #1E4C85; --primary-l: #DDEAF8; --line: #D9E3EE; }
+html[data-tema="morado"] { --bg: #F8F5FC; --primary: #6544A5; --primary-d: #4E3385; --primary-l: #E8E0F6; --line: #E3DCEF; }
+html[data-tema="terracota"] { --bg: #FBF3EA; --primary: #B4540F; --primary-d: #8E410B; --primary-l: #FBE3D1; --line: #EBDACB; }
